@@ -1,0 +1,29 @@
+[project]
+name = "plugdrop"
+version = "1.0.0"
+description = "Your iPhone's real albums and files on Windows, over a USB cable"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+authors = [{ name = "umesh-404" }]
+requires-python = ">=3.14"
+dependencies = [
+    "pillow>=13.0.0",
+    "pillow-heif>=1.9.0",
+    "pymobiledevice3>=11.76.0",
+    "pywebview>=6.2.1",
+    "starlette>=1.10.0",
+    "uvicorn>=0.56.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pyinstaller>=6.22.3",
+    "pytest>=9.2.0",
+    "websockets>=17.4",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+tmp_path_retention_policy = "none"
