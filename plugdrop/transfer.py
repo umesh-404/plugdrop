@@ -40,6 +40,7 @@ class PhotoOptions:
     sidecars: bool = True  # Apple .AAE edit instructions and .xmp captions/albums
     layout: str = "album"  # album, month or flat
     jpeg: bool = False  # also make a JPEG of each HEIC
+    names: str = "{name}"  # what files are called, see wanted_name
 
 
 @dataclass
@@ -214,32 +215,49 @@ async def _sources(phone: Phone, asset: Asset, opts: PhotoOptions) -> list[_Sour
     return out
 
 
-def wanted_name(asset: Asset) -> str:
-    """The name a photo's files get on the PC, without the extension."""
-    name = asset.original_name
-    return clean_name(name.rsplit(".", 1)[0] if "." in name else name, 120)
+def wanted_name(asset: Asset, album: tuple[str, ...] | None = None, pattern: str = "{name}") -> str:
+    """The name a photo's files get on the PC, without the extension.
+
+    The pattern may contain {name}, {date}, {time}, {year}, {month}, {day} and {album}. Dates are those of the place
+    where the photo was taken. A name used twice gets a number, so no pattern can ever make photos replace each other.
+    """
+    original = asset.original_name.rsplit(".", 1)[0] if "." in asset.original_name else asset.original_name
+    t = local_time(asset)
+    values = {"name": original, "date": f"{t:%Y-%m-%d}", "time": f"{t:%H.%M.%S}", "year": f"{t:%Y}", "month": f"{t:%m}", "day": f"{t:%d}",
+              "album": album[-1] if album else ""}
+    name = re.sub(r"\{(\w+)\}", lambda m: values.get(m[1].lower(), m[0]), pattern)
+    if album is None and "{album}" in pattern.lower():  # don't leave the separators around nothing
+        name = re.sub(r"\s{2,}", " ", name).strip(" -_,")
+    return clean_name(name if name.strip(" .") else original, 120)
 
 
 class _Places:
     """Hands out target names. Never reuses a name for a different photo, never overwrites."""
 
-    def __init__(self):
+    def __init__(self, pattern: str = "{name}"):
+        self._pattern = pattern
         self._taken: dict[tuple[str, str], str] = {}
         self._given: dict[tuple[str, str], str] = {}
+        self._first: dict[tuple[str, str], int] = {}  # where to begin counting; every number before is taken
         self._locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
 
-    async def base_for(self, phone: Phone, folder: str, asset: Asset, first: _Source) -> str:
+    async def base_for(self, phone: Phone, folder: str, asset: Asset, first: _Source, album: tuple[str, ...] | None = None) -> str:
         """The same answer again if the connection broke and the photo is tried once more."""
         key = (folder.lower(), asset.uuid)
         if key not in self._given:
-            self._given[key] = await self._find(phone, folder, asset, first)
+            self._given[key] = await self._find(phone, folder, asset, first, album)
         return self._given[key]
 
-    async def _find(self, phone: Phone, folder: str, asset: Asset, first: _Source) -> str:
-        wanted = wanted_name(asset)
+    async def _find(self, phone: Phone, folder: str, asset: Asset, first: _Source, album: tuple[str, ...] | None) -> str:
+        wanted = wanted_name(asset, album, self._pattern)
+        name = lambda n: wanted if n == 1 else f"{wanted} ({n})"  # noqa: E731
         async with self._locks[folder.lower(), wanted.lower()]:  # same-named photos take turns
-            for n in itertools.count(1):
-                base = wanted if n == 1 else f"{wanted} ({n})"
+            first_free = self._first.get((folder.lower(), wanted.lower()), 1)
+            while (folder.lower(), name(first_free).lower()) in self._taken:
+                first_free += 1
+            self._first[folder.lower(), wanted.lower()] = first_free
+            for n in itertools.count(first_free):
+                base = name(n)
                 key = (folder.lower(), base.lower())
                 if self._taken.get(key, asset.uuid) != asset.uuid:
                     continue
@@ -471,11 +489,11 @@ async def copy_photos(phone: Phone, library: Library, job: Job, groups: list[tup
         if job.stop:
             raise Cancelled
         plan.sort(key=lambda p: p[1].created)
-        expected = [(os.path.join(_photo_folder(job.dest, asset, album, opts.layout), wanted_name(asset) + s.suffix), s.size)
+        expected = [(os.path.join(_photo_folder(job.dest, asset, album, opts.layout), wanted_name(asset, album, opts.names) + s.suffix), s.size)
                     for album, asset, sources in plan for s in sources]
         await asyncio.to_thread(_check_space, job, expected)
         job.state = "copying"
-        places, uncopied = _Places(), deque(plan)
+        places, uncopied = _Places(opts.names), deque(plan)
 
         async def copy(phone, lane, item):
             album, asset, sources = item
@@ -483,7 +501,7 @@ async def copy_photos(phone: Phone, library: Library, job: Job, groups: list[tup
             done = 0
             try:
                 os.makedirs(folder, exist_ok=True)
-                base = await places.base_for(phone, folder, asset, sources[0])
+                base = await places.base_for(phone, folder, asset, sources[0], album)
                 for s in sources:
                     target = await _copy(phone, job, lane, s.path, s.size, os.path.join(folder, base + s.suffix), asset.created)
                     done += 1

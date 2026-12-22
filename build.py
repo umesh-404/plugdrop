@@ -1,10 +1,12 @@
 """Build the program and its installer: `uv run python build.py` makes dist/PlugDrop and dist/PlugDrop-Setup-x.y.z.exe."""
 
 import importlib.metadata
+import subprocess
 import tempfile
 from pathlib import Path
 
 import PyInstaller.__main__
+import pytun_pmd3
 from PIL import Image, ImageDraw, ImageFont
 
 from plugdrop import __version__
@@ -53,12 +55,19 @@ def notices() -> None:
 common = ["--noconfirm", "--clean", "--windowed", f"--specpath={ROOT / 'build'}"]
 PyInstaller.__main__.run([
     "launch.py", "--name=PlugDrop", *common, f"--version-file={version_file('PlugDrop')}", f"--icon={ROOT / 'plugdrop/web/icon.ico'}",
-    f"--add-data={ROOT / 'plugdrop/web'};plugdrop/web", "--collect-data=pymobiledevice3", "--copy-metadata=pymobiledevice3",
+    f"--add-data={ROOT / 'plugdrop/web'};plugdrop/web", "--collect-data=pymobiledevice3", "--copy-metadata=pymobiledevice3", "--copy-metadata=pyimg4",
+    # loaded with the private network to the iPhone, for its screen
+    f"--add-binary={Path(pytun_pmd3.__file__).parent / 'wintun/bin/amd64/wintun.dll'};pytun_pmd3/wintun/bin/amd64",
     "--exclude-module=tkinter", "--exclude-module=pytest", "--exclude-module=tests",
     # only used by pymobiledevice3's command line
     "--exclude-module=jedi", "--exclude-module=parso", "--exclude-module=IPython", "--exclude-module=matplotlib",
 ])
 notices()
+with tempfile.TemporaryDirectory() as folder:
+    result = Path(folder, "check.txt")
+    subprocess.run([ROOT / "dist/PlugDrop/PlugDrop.exe", "--check", result], timeout=60, check=True)
+    if problem := result.read_text("utf-8"):
+        raise SystemExit(f"something is missing in the program:\n{problem}")
 with tempfile.TemporaryDirectory() as folder:
     PyInstaller.__main__.run([
         "installer.py", f"--name=PlugDrop-Setup-{__version__}", "--onefile", *common, f"--version-file={version_file('PlugDrop Setup')}",

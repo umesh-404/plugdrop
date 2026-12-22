@@ -114,6 +114,41 @@ def test_everything_belonging_to_a_photo_is_copied_unchanged(b, tmp_path):
         assert info.st_birthtime == pytest.approx(1_700_000_000.25, abs=0.01)
 
 
+def test_files_can_be_named_by_date_time_and_album(b, tmp_path):
+    first = b.photo("IMG_1.HEIC", b"one", created=1_700_000_000, companions=[("IMG_1.MOV", b"clip")], edited={"FullSizeRender.heic": b"e"}, original="DSC 9.HEIC")
+    same = b.photo("IMG_2.HEIC", b"two", created=1_700_000_000.4)
+    b.album("Goa: day 1", [first, same])
+    phone = b.finish()
+    lib = run(library.load(phone))
+    whole = [(("Trips", "Goa: day 1"), lib.albums[0].items)]
+    options = {"lib": lib, "sidecars": False}
+    for pattern, wanted in {
+        "{date} {name}": {"2023-11-15 DSC 9.HEIC", "2023-11-15 DSC 9.MOV", "2023-11-15 DSC 9 (edited).heic", "2023-11-15 IMG_2.HEIC"},
+        "{date} {time}": {"2023-11-15 03.43.20.HEIC", "2023-11-15 03.43.20.MOV", "2023-11-15 03.43.20 (edited).heic", "2023-11-15 03.43.20 (2).HEIC"},
+        "{Album}, {year}{month}{day}": {"Goa_ day 1, 20231115.HEIC", "Goa_ day 1, 20231115.MOV", "Goa_ day 1, 20231115 (edited).heic", "Goa_ day 1, 20231115 (2).HEIC"},
+        "a/b {other}": {"a_b {other}.HEIC", "a_b {other}.MOV", "a_b {other} (edited).heic", "a_b {other} (2).HEIC"},
+    }.items():
+        out = tmp_path / str(len(list(tmp_path.iterdir())))
+        for again in (False, True):  # the second time everything is recognised, whatever the names
+            job = run(copy(phone, out, whole, names=pattern, **options))
+            assert (job.state, job.copied, job.already_there) == ("done", 0 if again else 4, 4 if again else 0)
+            assert set(tree(out)) == wanted
+    run(copy(phone, tmp_path / "none", names="{album} - {name}", **options))
+    assert "DSC 9.HEIC" in tree(tmp_path / "none"), "without an album, nothing is left of it"
+    run(copy(phone, tmp_path / "empty", names=" . ", **options))
+    assert "DSC 9.HEIC" in tree(tmp_path / "empty")
+
+
+def test_one_name_for_many_photos(b, tmp_path):
+    for n in range(120):
+        b.photo(f"IMG_{n}.JPG", b"%d" % n, created=1_700_000_000 + n)
+    phone = b.finish()
+    for copied in (120, 0):
+        job = run(copy(phone, tmp_path / "out", names="Holiday", sidecars=False))
+        assert (job.state, job.copied, job.failures) == ("done", copied, [])
+    assert sorted(tree(tmp_path / "out").values()) == sorted(b"%d" % n for n in range(120))
+
+
 def test_only_real_edits_count_as_edited(b, tmp_path):
     """The Camera's own crop or blur gives a photo a finished version too, but nobody edited it."""
     render = {"FullSizeRender.heic": b"shown"}

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import websockets
 
+from plugdrop import __version__
 from tests.run_interface import EDGE, ROOT, Page
 
 OUT = ROOT / "docs"
@@ -73,9 +74,11 @@ async def main() -> None:
         site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=site.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{site.server_port}/"
-        name = "PlugDrop-Setup-1.1.0.exe"
+        major, minor, _ = map(int, __version__.split("."))
+        newer = f"{major}.{minor + 1}.0"  # so that an update is offered
+        name = f"PlugDrop-Setup-{newer}.exe"
         asset = {"name": name, "size": 1, "digest": "sha256:" + "0" * 64, "browser_download_url": base + name}
-        (folder / "latest").write_text(json.dumps({"tag_name": "v1.1.0", "body": notes, "draft": False, "prerelease": False, "assets": [asset]}))
+        (folder / "latest").write_text(json.dumps({"tag_name": f"v{newer}", "body": notes, "draft": False, "prerelease": False, "assets": [asset]}))
         app = subprocess.Popen([sys.executable, "-m", "plugdrop", "--demo", "--no-window", "--port", "0", "--updates", base + "latest"], cwd=ROOT, stdout=subprocess.PIPE, text=True)
         edge = subprocess.Popen([str(EDGE), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={tmp}/edge", "--no-first-run", "--disable-extensions",
                                  "--disable-sync", "--disable-features=msImplicitSignin,msEdgeWelcomePage", "--allow-file-access-from-files", "about:blank"],
@@ -120,6 +123,14 @@ async def main() -> None:
                 await page.run("document.querySelector('[name=close]').click()" + PAUSE)
                 await shot("files", NAV % "On My iPhone")
                 await shot("storage", NAV % "Storage")
+                await shot("dates", NAV % "All photos" + PAUSE + "; document.querySelector('#dates').click(); for (const [n, d] of [['from', '2025-04-01'], ['to', '2025-05-15']]) { const f = document.querySelector('#' + n); f.value = d; f.dispatchEvent(new Event('change')); }")
+                await page.run("document.querySelector('#when').hidePopover();" + NAV % "iPhone Screen" + PAUSE + "; document.querySelector('.setup .primary')?.click()")
+                for _ in range(100):
+                    await asyncio.sleep(0.2)
+                    if await page.run("!!document.querySelector('.device.ready')"):
+                        break
+                await shot("screen", "document.activeElement.blur(); await new Promise(r => setTimeout(r, 1200))")
+                await page.run("document.querySelector('#actions').lastElementChild.click()")
                 await look("light")
                 await shot("light", NAV % "Albums")
                 await look("dark")
@@ -153,7 +164,7 @@ async def main() -> None:
                 hero = (f'<h1>PlugDrop</h1><p>Your iPhone’s real albums and files on Windows, over a cable.</p><img class="icon" src="data:image/svg+xml;base64,{icon}">')
                 phone = f'<div class="phone"><div class="screen"><div class="island"></div><b>Library</b><div class="grid">{grid}</div></div></div>'
                 await compose("hero", 1280, 760, 84, 222, 880, blue, shots["photos"], PHONE.format(), hero + phone)
-                for name in ("albums", "select", "copy", "viewer", "files", "storage", "update"):
+                for name in ("albums", "select", "dates", "copy", "viewer", "files", "storage", "screen", "update"):
                     await compose(name, 1280, 850, 60, 40, 1160, soft["dark"], shots[name])
                 await compose("light", 1280, 850, 60, 40, 1160, soft["light"], shots["light"], light=True)
                 print({f.name: f"{f.stat().st_size // 1024} KB" for f in sorted(OUT.glob("*.webp"))}, page.problems)

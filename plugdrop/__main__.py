@@ -55,8 +55,10 @@ class Server:
                 task.cancel()
             for job in self.state.jobs.values():
                 job.stop = True
+            screen = asyncio.create_task(self.state.screen.stop())
             if self.state.tasks:  # lets a copy in progress remove its unfinished file
                 await asyncio.wait(self.state.tasks, timeout=5)
+            await asyncio.wait({screen}, timeout=6)  # the helper finishes on its own, even without us
             await self.state.drop()
 
     def start(self) -> None:
@@ -245,15 +247,32 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--no-updates", action="store_true", help="don't ask GitHub for new versions")
     parser.add_argument("--uninstall", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--screen", metavar="UDID", help=argparse.SUPPRESS)  # the helper process for an iPhone's screen
+    parser.add_argument("--check", metavar="FILE", help=argparse.SUPPRESS)  # build.py: is everything in the program?
     parser.add_argument("--updates", metavar="URL", help=argparse.SUPPRESS)  # another source, for testing
     args = parser.parse_args()
     if args.uninstall:
         uninstall()
         return
+    if args.check:
+        from . import mirror
+
+        Path(args.check).write_text(mirror.check(), "utf-8")
+        return
     DATA.mkdir(parents=True, exist_ok=True)
-    handler = logging.handlers.RotatingFileHandler(DATA / "plugdrop.log", maxBytes=1 << 20, backupCount=1, encoding="utf-8")
+    handler = logging.handlers.RotatingFileHandler(DATA / ("screen.log" if args.screen else "plugdrop.log"), maxBytes=1 << 20, backupCount=1, encoding="utf-8")
     logging.basicConfig(level=logging.WARNING, handlers=[handler], format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
+    if args.screen:
+        from . import mirror
+
+        if args.demo:
+            from tests.fakescreen import source
+        else:
+            source = mirror.iphone(args.screen, DATA)
+        asyncio.run(mirror.run(source))
+        logging.shutdown()
+        os._exit(0)
     if args.demo:
         from tests.fakephone import FakePhone
 

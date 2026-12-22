@@ -1,8 +1,10 @@
-const $ = (s, root = document) => root.querySelector(s);
+import { closeScreen, openScreen } from "./screen.js";
+
+export const $ = (s, root = document) => root.querySelector(s);
 const VIDEO = 1, LIVE = 2, FAVORITE = 4, EDITED = 8, SELFIE = 16, RAW = 32, BURST = 64, CLOUD = 128, COPIED = 256;
 
 /** Build an element: h("button.primary", {onclick}, "Copy"). Text is always inserted as text. */
-function h(spec, props = {}, ...children) {
+export function h(spec, props = {}, ...children) {
   const [tag, ...classes] = spec.split(".");
   const el = document.createElement(tag || "div");
   if (classes.length) el.className = classes.join(" ");
@@ -14,7 +16,7 @@ function h(spec, props = {}, ...children) {
   el.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
   return el;
 }
-function icon(name) {
+export function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
   use.setAttribute("href", `#i-${name}`);
@@ -69,7 +71,7 @@ const timeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", tim
 const fileFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
 let toastTimer;
-function toast(text) {
+export function toast(text) {
   const el = $("#toast");
   el.textContent = text;
   el.popover = "manual"; // above an open viewer or sheet
@@ -79,26 +81,26 @@ function toast(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove("show"), 4500);
 }
-async function api(path, options) {
+export async function api(path, options) {
   const response = await fetch(path, options);
   const body = response.headers.get("content-type")?.includes("json") ? await response.json() : null;
   if (!response.ok) throw new Error(body?.error || "Something went wrong. Try again.");
   return body;
 }
-const post = (path, body) => api(path, { method: "POST", body: body && JSON.stringify(body) });
-const attempt = async work => { try { return await work(); } catch (e) { toast(e.message); } };
+export const post = (path, body) => api(path, { method: "POST", body: body && JSON.stringify(body) });
+export const attempt = async work => { try { return await work(); } catch (e) { toast(e.message); } };
 
-function remembered(key, fallback) {
+export function remembered(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
 }
-const remember = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+export const remember = (key, value) => localStorage.setItem(key, JSON.stringify(value));
 
 // ---- state ------------------------------------------------------------------
 
-const S = {
+export const S = {
   live: null, version: 0, assets: [], byId: new Map(), albums: [], hidden: 0, apps: null,
   view: { type: "albums" }, query: "", items: [], selected: new Set(), anchor: null,
-  zoom: remembered("zoom", 150), place: 0, selecting: false, icons: remembered("file-icons", true), sort: { album: "", set: "new" }, sends: [], activityHidden: false,
+  zoom: remembered("zoom", 150), place: 0, selecting: false, icons: remembered("file-icons", true), dates: null, sort: { album: "", set: "new" }, sends: [], activityHidden: false,
 };
 
 const COLLECTIONS = [
@@ -160,9 +162,11 @@ async function update(now) {
     else { render(); $("#scroll").scrollTop = keep; paint(); }
     if (!S.apps) loadApps();
   }
-  if (now.status !== before?.status || now.progress !== before?.progress) renderStatus();
+  const differs = key => JSON.stringify(now[key]) !== JSON.stringify(before?.[key]);
+  if (now.status !== before?.status || now.progress !== before?.progress || differs("asking") || (now.asking && differs("phones"))) renderStatus();
   if (now.status === "ready" && V.retry && $("#viewer").open) { V.retry = false; renderViewer(); }
-  if (JSON.stringify(now.phone) !== JSON.stringify(before?.phone)) renderPhone();
+  if (differs("phone") || differs("phones")) renderPhone();
+  if (differs("screen") && S.view.type === "screen" && !$("#app").hidden) openScreen();
   renderUpdate();
   for (const job of now.jobs) {
     const was = before?.jobs.find(j => j.id === job.id);
@@ -182,20 +186,36 @@ const loadApps = () => attempt(async () => {
 const HELP = {
   connecting: ["Looking for your iPhone…"],
   closed: ["PlugDrop has closed", "Close this window and open PlugDrop again from its shortcut."],
-  no_phone: ["Connect your iPhone", "Plug it into this PC with a USB cable and unlock it. Your albums appear here by themselves."],
-  untrusted: ["Trust this PC on your iPhone", null, ["Unlock your iPhone.", "Tap Trust when it asks about this computer.", "Enter your passcode."]],
-  locked: ["Unlock your iPhone", "Enter your passcode on the phone to continue."],
+  no_phone: ["Connect your iPhone", "Plug any iPhone or iPad into this PC with a USB cable and unlock it. Your albums appear here by themselves.",
+    null, "Nothing happens? Some cables only charge. Try another one, plugged straight into the PC."],
+  untrusted: ["Trust this PC on your iPhone", null, ["Unlock your iPhone.", "Tap Trust when it asks about this computer.", "Enter your passcode."],
+    "This is asked only once. No question on the screen? Unplug the cable and plug it back in."],
+  locked: ["Unlock your iPhone", "Enter your passcode on it to continue."],
   denied: ["Your iPhone was told not to trust this PC", "Unplug it, plug it back in, then tap Trust."],
   no_service: ["One Apple component is needed", "Windows reaches your albums through Apple’s USB service, which comes with the free Apple Devices app. Open the app once to start the service."],
   library_error: ["Your photo library couldn’t be read"],
   error: ["Couldn’t connect to your iPhone", "Unplug it, plug it back in and unlock it."],
 };
 
+const kind = () => S.live?.phone?.kind || S.live?.asking?.kind || "iPhone";
+export const own = text => text && kind() !== "iPhone" ? text.replaceAll("iPhone", kind()) : text;
+
+/** Switch to another phone that is plugged in. */
+const usePhone = udid => attempt(async () => {
+  try { await post("/api/phone", { udid }); } catch (e) { renderPhone(); throw e; }
+  S.version = 0;
+  S.apps = null;
+  Object.assign(S, { view: { type: "albums" }, query: "", dates: null, selecting: false });
+  S.selected.clear();
+  $("#search").value = "";
+});
+
 function renderStatus() {
   const { status, detail, progress } = S.live, ready = status === "ready" || (["loading", "connecting"].includes(status) && S.version > 0); // a short hiccup hides nothing
   $("#app").hidden = !ready;
   $("#welcome").hidden = ready;
   if (ready) { $("#refresh")?.toggleAttribute("disabled", status !== "ready"); return; }
+  closeScreen();
   if ($("#viewer").open) $("#viewer").close();
   if ($("#copy").open) $("#copy").close();
   S.version = 0;
@@ -206,11 +226,14 @@ function renderStatus() {
       h("div.meter", {}, h("i", { style: `transform:scaleX(${progress})` })));
     return;
   }
-  const [title, text, steps] = HELP[status] || HELP.error;
+  const [title, text, steps, hint] = HELP[status] || HELP.error, { asking, phones = [] } = S.live;
+  const others = asking ? phones.filter(p => p.udid !== asking.udid) : [];
   $("#welcome").replaceChildren(...[
-    h("h1", {}, title),
-    text && h("p", {}, text),
-    steps && h("ol", {}, steps.map(s => h("li", {}, s))),
+    h("h1", {}, asking?.name ? title.replace("your iPhone", asking.name).replace("Your iPhone", asking.name) : own(title)),
+    text && h("p", {}, status === "no_phone" ? text : own(text)),
+    steps && h("ol", {}, steps.map(s => h("li", {}, own(s)))),
+    hint && h("p.hint", {}, hint),
+    others.length > 0 && h("div.buttons", {}, others.map(p => h("button", { onclick: () => usePhone(p.udid) }, `Use ${p.name} instead`))),
     (status === "library_error" || status === "error") && detail && h("p", {}, detail),
     status === "no_service" && h("div.buttons", {},
       h("button.primary", { onclick: () => post("/api/open-apple-devices") }, "Open Apple Devices"),
@@ -253,11 +276,14 @@ $("#update-now").onclick = () => attempt(() => post("/api/update"));
 // ---- sidebar ----------------------------------------------------------------
 
 function renderPhone() {
-  const p = S.live.phone;
+  const p = S.live.phone, plugged = S.live.phones || [];
   if (!p?.total) return;
   $("#phone").replaceChildren(
-    h("strong", { title: p.name }, p.name),
-    h("small", {}, `${p.model}, iOS ${p.ios}`),
+    plugged.length > 1
+      ? h("select", { "aria-label": "iPhone to show", title: "Show another iPhone", onchange: e => usePhone(e.target.value) },
+        plugged.map(x => h("option", { value: x.udid, selected: x.udid === p.udid }, x.name)))
+      : h("strong", { title: p.name }, p.name),
+    h("small", {}, `${p.model}, ${p.kind === "iPad" ? "iPadOS" : "iOS"} ${p.ios}`),
     h("div.meter", {}, h("i", { style: `transform:scaleX(${(p.total - p.free) / p.total})` })),
     h("small", {}, `${size(p.free)} free of ${size(p.total)}`));
 }
@@ -267,11 +293,13 @@ function go(view) {
   S.selected.clear();
   S.anchor = null;
   S.query = $("#search").value = "";
+  S.dates = null;
   S.selecting = false;
+  if (view.type === "screen") openScreen(true);
   render();
   $("#scroll").scrollTop = S.place = 0;
 }
-const noPhotos = type => ["files", "storage", "apps"].includes(type);
+const noPhotos = type => ["files", "storage", "apps", "screen"].includes(type);
 const sameView = v => v.type === S.view.type && v.id === S.view.id;
 
 function renderNav() {
@@ -288,7 +316,8 @@ function renderNav() {
   $("#nav").replaceChildren(...[
     item({ type: "albums" }, "Albums", "albums", S.albums.length),
     set(all, true), set(fresh, true), set(favorites),
-    h("h2", {}, "iPhone"), item({ type: "apps" }, "On My iPhone", "folder"), item({ type: "storage" }, "Storage", "storage"),
+    h("h2", {}, kind()), item({ type: "apps" }, own("On My iPhone"), "folder"), item({ type: "storage" }, "Storage", "storage"),
+    item({ type: "screen" }, own("iPhone Screen"), "mirror"),
     h("h2", {}, "Media types"), ...TYPES.map(t => set(t)),
     S.albums.length > 0 && h("h2", {}, "My albums"),
     ...S.albums.map(a => item({ type: "album", id: a.id }, [...a.folder, a.title].join(" / "), "album", a.items.length, a.cover && `/api/thumb/${a.cover}`)),
@@ -304,16 +333,70 @@ function matches(a, words) {
   return words.every(w => text.includes(w));
 }
 
+// ---- dates ------------------------------------------------------------------
+
+/** Photos carry the clock time of the place where they were taken, counted as if it were UTC. Days are counted the same way. */
+const DAY = 864e5;
+const dayOf = (year, month, date) => Date.UTC(year, month, date);
+const PRESETS = [ // name, and its first and last day given today's year, month and date
+  ["Today", (y, m, d) => [dayOf(y, m, d), dayOf(y, m, d)]],
+  ["Yesterday", (y, m, d) => [dayOf(y, m, d - 1), dayOf(y, m, d - 1)]],
+  ["Last 7 days", (y, m, d) => [dayOf(y, m, d - 6), dayOf(y, m, d)]],
+  ["Last 30 days", (y, m, d) => [dayOf(y, m, d - 29), dayOf(y, m, d)]],
+  ["This month", (y, m) => [dayOf(y, m, 1), dayOf(y, m + 1, 0)]],
+  ["Last month", (y, m) => [dayOf(y, m - 1, 1), dayOf(y, m, 0)]],
+  ["This year", y => [dayOf(y, 0, 1), dayOf(y, 11, 31)]],
+  ["Last year", y => [dayOf(y - 1, 0, 1), dayOf(y - 1, 11, 31)]],
+];
+
+/** The chosen days as [first, last]; either may be missing. */
+function chosenDays() {
+  if (!S.dates) return [null, null];
+  const preset = PRESETS.find(p => p[0] === S.dates.preset), now = new Date();
+  if (preset) return preset[1](now.getFullYear(), now.getMonth(), now.getDate());
+  const { from, to } = S.dates;
+  return from !== null && to !== null && from > to ? [to, from] : [from, to];
+}
+function datesLabel() {
+  if (!S.dates) return "";
+  if (S.dates.preset) return S.dates.preset;
+  const [from, to] = chosenDays(), day = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" });
+  return from === null ? `Until ${day.format(to)}` : to === null ? `Since ${day.format(from)}` : day.formatRange(from, to);
+}
+function chooseDates(dates) {
+  S.dates = dates;
+  S.selected.clear();
+  S.anchor = null;
+  render();
+  $("#scroll").scrollTop = 0;
+}
+function renderDates() {
+  const [from, to] = chosenDays(), iso = at => at === null ? "" : new Date(at).toISOString().slice(0, 10);
+  const button = $("#dates");
+  button.classList.toggle("on", !!S.dates);
+  button.title = S.dates ? `Dates: ${datesLabel()}` : "Choose dates";
+  button.setAttribute("aria-label", button.title);
+  const choice = (name, dates) => h("button", { "aria-pressed": String((S.dates?.preset ?? (S.dates ? null : "All dates")) === name), onclick: () => chooseDates(dates) }, name);
+  patchChildren($("#presets"), [choice("All dates", null), ...PRESETS.map(([name]) => choice(name, { preset: name }))]);
+  for (const [id, at] of [["from", from], ["to", to]]) if (document.activeElement !== $(`#${id}`)) $(`#${id}`).value = iso(at);
+}
+for (const id of ["from", "to"]) $(`#${id}`).onchange = () => {
+  const [from, to] = ["from", "to"].map(x => { const at = $(`#${x}`).valueAsNumber; return Number.isNaN(at) ? null : at; });
+  chooseDates(from === null && to === null ? null : { from, to });
+};
+
 function render() {
   renderNav();
   const { type, id } = S.view, words = S.query.toLowerCase().split(/\s+/).filter(Boolean);
   grid = null;
   $("#search").hidden = noPhotos(type);
-  $("#zoom").hidden = $("#sort").hidden = type === "albums" || $("#search").hidden;
+  $("#zoom").hidden = $("#sort").hidden = $("#dates").hidden = type === "albums" || $("#search").hidden;
   const back = { album: "Back to albums", files: "Back" }[type];
   $("#back").hidden = !back;
   if (back) $("#back").ariaLabel = $("#back").title = back;
   $("#notice").hidden = true;
+  if (type === "screen") { openScreen(); paintSelection(); return; }
+  closeScreen();
   if (type === "files") { openFolder(); renderNotice(); return; }
   if (type === "storage") { openStorage(); return; }
   if (type === "apps") { renderApps(); loadApps(); return; }
@@ -324,17 +407,19 @@ function render() {
     const sort = S.sort[type], source = album ? album.items : S.assets.filter(collection[3]);
     $("#sort").value = sort;
     $("#sort").options[0].hidden = !album;
-    S.items = words.length ? source.filter(a => matches(a, words)) : [...source];
+    const [from, to] = chosenDays(), some = words.length > 0 || !!S.dates;
+    S.items = source.filter(a => (from === null || a.at >= from) && (to === null || a.at < to + DAY) && (!words.length || matches(a, words)));
+    renderDates();
     if (sort) S.items.sort({ new: (a, b) => b.at - a.at, old: (a, b) => a.at - b.at, big: (a, b) => b.bytes - a.bytes }[sort]);
     const videos = S.items.filter(a => a.flags & VIDEO).length, photos = S.items.length - videos;
     heading(album ? album.title : collection[1],
-      [photos && count(photos, "photo"), videos && count(videos, "video"), S.items.length && size(S.items.reduce((n, a) => n + a.bytes, 0))]
+      [datesLabel(), photos && count(photos, "photo"), videos && count(videos, "video"), S.items.length && size(S.items.reduce((n, a) => n + a.bytes, 0))]
         .filter(Boolean).join(", "));
     actions(
       id === "all" && refreshButton(),
       S.items.length > 0 && selectButton(),
-      S.items.length > 0 && h("button.primary", { onclick: () => copyPhotos(S.items) }, `Copy ${words.length ? "results" : "all"} to PC`));
-    renderGrid(sort === "new" || sort === "old", words.length > 0);
+      S.items.length > 0 && h("button.primary", { onclick: () => copyPhotos(S.items) }, `Copy ${words.length ? "results" : some ? "these" : "all"} to PC`));
+    renderGrid(sort === "new" || sort === "old", some);
   }
   renderNotice();
   if (type !== "albums") {
@@ -344,13 +429,13 @@ function render() {
   paintSelection();
 }
 
-function heading(title, subtitle) {
+export function heading(title, subtitle) {
   $("#title").textContent = title;
   $("#title").title = title;
   $("#subtitle").replaceChildren(...[subtitle].flat());
   document.title = `${title} - PlugDrop`;
 }
-const actions = (...buttons) => $("#actions").replaceChildren(...buttons.filter(Boolean));
+export const actions = (...buttons) => $("#actions").replaceChildren(...buttons.filter(Boolean));
 const refreshButton = () => h("button.icon", {
   id: "refresh", onclick: () => post("/api/refresh"), "aria-label": "Refresh from iPhone", title: "Refresh from iPhone",
   disabled: S.live.status === "loading",
@@ -410,7 +495,7 @@ const HEADER = 48, GAP = 3;
 
 function renderGrid(byMonth, searching) {
   if (!S.items.length) {
-    $("#content").replaceChildren(searching ? empty("Nothing matches", "Try a file name, a word from a caption, or a date such as “March 2025”.")
+    $("#content").replaceChildren(S.dates ? empty("No photos from these dates", h("button", { onclick: () => chooseDates(null) }, "Show all dates")) : searching ? empty("Nothing matches", "Try a file name, a word from a caption, or a date such as “March 2025”.")
       : S.view.id === "new" ? empty("Everything is on this PC", "New photos you take will show up here.") : empty("This album is empty"));
     return;
   }
@@ -1010,12 +1095,43 @@ function reveal(n) {
 
 let sheet = null;
 
-function openSheet(title, bytes, isPhotos, albumLabel, start) {
-  sheet = { bytes, isPhotos, start, going: false, fromSelection: false, autoMonth: false };
+const TOKENS = [["Original name", "{name}"], ["Date", "{date}"], ["Time", "{time}"], ["Year", "{year}"], ["Month", "{month}"], ["Day", "{day}"], ["Album", "{album}"]];
+$("#tokens").replaceChildren(...TOKENS.map(([label, token]) => h("button", { type: "button", onclick: () => {
+  const field = $("#pattern");
+  field.setRangeText(token, field.selectionStart, field.selectionEnd, "end");
+  field.focus();
+  showExample();
+} }, label)));
+const chosenNames = () => $("#names").value || $("#pattern").value.trim() || "{name}";
+let exampleTimer, exampleTurn = 0;
+function showExample() {
+  clearTimeout(exampleTimer);
+  const turn = ++exampleTurn, { sample } = sheet;
+  if (!sample) { $("#example").textContent = ""; return; }
+  exampleTimer = setTimeout(async () => {
+    let text = "";
+    try { text = `For example ${(await api(`/api/name?${new URLSearchParams({ photo: sample.photo, album: sample.album || "", names: chosenNames() })}`)).name}`; } catch { /* only an example */ }
+    if (turn === exampleTurn) $("#example").textContent = text;
+  }, 60);
+}
+$("#names").onchange = () => {
+  $("#own").hidden = !!$("#names").value;
+  if (!$("#names").value) { if (!$("#pattern").value) $("#pattern").value = "{date} {name}"; $("#pattern").focus(); }
+  showExample();
+};
+$("#pattern").oninput = showExample;
+
+function openSheet(title, bytes, isPhotos, albumLabel, start, sample = null) {
+  sheet = { bytes, isPhotos, start, sample, going: false, fromSelection: false, autoMonth: false };
   $("#copy-title").textContent = title;
-  $("#layout").hidden = $("#extras").hidden = !isPhotos;
+  $("#layout").hidden = $("#extras").hidden = $("#naming").hidden = !isPhotos;
   $("#layout-album").textContent = albumLabel || "By album";
-  const saved = { edited: true, live_video: true, sidecars: true, jpeg: false, layout: "album", ...remembered("options", {}) };
+  const saved = { edited: true, live_video: true, sidecars: true, jpeg: false, layout: "album", names: "{name}", ...remembered("options", {}) };
+  $("#names").value = saved.names;
+  if ($("#names").selectedIndex < 0) $("#names").value = ""; // the user's own pattern
+  $("#pattern").value = $("#names").value ? "" : saved.names;
+  $("#own").hidden = !!$("#names").value;
+  if (isPhotos) showExample();
   for (const name of ["edited", "live_video", "sidecars", "jpeg"]) $(`[name=${name}]`).checked = saved[name];
   sheet.autoMonth = !albumLabel && saved.layout === "album";
   $("#layout-album").title = albumLabel || "";
@@ -1061,7 +1177,7 @@ $("#copy form").onsubmit = e => {
   const job = sheet;
   if (job.going) return;
   job.going = true;
-  const dest = $("#dest").value.trim(), options = { layout: $("[name=layout]:checked").value };
+  const dest = $("#dest").value.trim(), options = { layout: $("[name=layout]:checked").value, names: chosenNames() };
   for (const name of ["edited", "live_video", "sidecars", "jpeg"]) options[name] = $(`[name=${name}]`).checked;
   remember(job.isPhotos ? "dest" : "dest-files", dest);
   // "By month" was only chosen for the user because there is no album here; keep their real preference.
@@ -1085,14 +1201,16 @@ function copyPhotos(items) {
   const whole = album && items.length === album.items.length;
   const title = items.length === 1 ? items[0].name : whole ? album.title : count(items.length, "item") + (album ? ` from ${album.title}` : "");
   openSheet(`Copy ${title}`, weight(items), true, album && "Album folder",
-    (dest, options) => post("/api/copy/photos", { title, dest, options, photos: items.map(a => a.id), from_album: album ? album.id : null }));
+    (dest, options) => post("/api/copy/photos", { title, dest, options, photos: items.map(a => a.id), from_album: album ? album.id : null }),
+    items.length > 0 && { photo: items[0].id, album: album?.id });
 }
 const weight = items => items.reduce((n, a) => n + (a.flags & CLOUD ? 0 : a.bytes), 0);
 
 function copyAlbums(albums) {
   const title = albums.length === 1 ? albums[0].title : count(albums.length, "album");
   openSheet(`Copy ${title}`, weight(albums.flatMap(x => x.items)), true, "By album",
-    (dest, options) => post("/api/copy/photos", { title, dest, options, albums: albums.map(a => a.id) }));
+    (dest, options) => post("/api/copy/photos", { title, dest, options, albums: albums.map(a => a.id) }),
+    albums.filter(a => a.items.length).slice(0, 1).map(a => ({ photo: a.items[0].id, album: a.id }))[0]);
 }
 function copyFiles(paths) {
   const title = paths.length === 1 ? paths[0].split("/").pop() : count(paths.length, "item");
@@ -1115,7 +1233,7 @@ const folderArt = id => h("i.folder", {}, id && h("img", { src: `/api/app-icon/$
 
 /** The same folders as under On My iPhone in the iPhone's Files app. */
 function renderApps() {
-  heading("On My iPhone", "Open a folder to copy files to this PC or to send files to your iPhone");
+  heading(own("On My iPhone"), "Open a folder to copy files to this PC or to send files to your iPhone");
   actions();
   renderSelection();
   const place = (a, note) => h("div.place", {}, h("button", { title: a.name, onclick: () => go({ type: "files", id: a.id, path: "" }) },
@@ -1444,7 +1562,7 @@ addEventListener("keydown", e => {
   }
   if (e.ctrlKey && e.key.toLowerCase() === "a" && !$("#app").hidden) {
     e.preventDefault();
-    if (!["apps", "storage"].includes(S.view.type)) selectAll();
+    if (!["apps", "storage", "screen"].includes(S.view.type)) selectAll();
   } else if (e.ctrlKey && e.key.toLowerCase() === "c" && S.selected.size && S.paste && !getSelection().toString()) { e.preventDefault(); S.paste(); }
   else if (e.ctrlKey && e.key.toLowerCase() === "f" && !$("#search").hidden) { e.preventDefault(); $("#search").focus(); }
   else if (e.key === "Escape" && (S.selected.size || S.selecting)) selecting(false);

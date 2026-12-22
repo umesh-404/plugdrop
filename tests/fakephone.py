@@ -209,6 +209,15 @@ class FakePhone(Phone):
     async def alive(self):
         return not self.faults.disconnected and not (self.root / "unplugged").exists()
 
+    async def developer_mode(self):
+        return not (self.root / "no-developer-mode").exists()
+
+    async def offer_developer_mode(self):
+        pass
+
+    def screen_command(self):
+        return ["--demo", "--screen", self.udid]
+
     async def close(self):
         pass
 

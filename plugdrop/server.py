@@ -24,10 +24,11 @@ from starlette.routing import Route
 
 from . import clipboard, files, transfer
 from .copying import CopyError, read_chunks
-from .device import LOST, USB3_MODELS, Phone, PhoneProblem, RealPhone
+from .device import LOST, USB3_MODELS, Phone, PhoneProblem, RealPhone, cable
 from .history import History
 from .library import Library, LibraryError, load
 from .pictures import Pictures
+from .screen import NotShown, Screen
 from .updates import Updater
 
 log = logging.getLogger("plugdrop")
@@ -63,6 +64,7 @@ class State:
         self._turns: dict[str, asyncio.Lock] = {}
         self.tasks: set[asyncio.Task] = set()
         self.pictures = Pictures()
+        self.screen = Screen()
         self.icons: dict[str, bytes | None] = {}
         self.icon_turn = asyncio.Lock()
         self.usage: dict | None = None
@@ -114,6 +116,8 @@ class State:
         if self._reload:
             self._reload = False
             await self._load()
+        if self.phone:
+            await self.phone.look_around()
 
     async def _still_there(self) -> bool:
         """Apple's service sometimes misses a beat; ask twice before giving up on a running copy."""
@@ -162,7 +166,7 @@ class State:
         """The phone for a copy whose connection broke: repaired, reconnected, or plugged in again."""
         if broken is self.phone and await broken.alive() and await broken.repair():
             return broken
-        RealPhone.prefer = broken.udid
+        cable.prefer = broken.udid
         if broken is self.phone:
             await self.lost()
         deadline = time.monotonic() + wait
@@ -177,6 +181,14 @@ class State:
         self.status = "connecting"  # first: closing may take longer than connecting again
         await self.drop()
         self._recheck.set()
+
+    async def choose(self, udid: str) -> None:
+        """Use another of the iPhones that are plugged in."""
+        if self.busy and self.phone and self.phone.udid != udid:
+            raise files.BadPath("Wait until the current copy has finished, or stop it, before you switch.")
+        cable.prefer = udid
+        if self.phone and self.phone.udid != udid:
+            await asyncio.gather(self.screen.stop(), self.lost())
 
     # -- jobs -------------------------------------------------------------
 
@@ -231,13 +243,15 @@ class State:
 
     def snapshot(self) -> dict:
         phone, lib = self.phone, self.library
+        asking = None if phone else cable.waiting  # its owner has to unlock it or tap Trust
         out = {
-            "status": self.status, "detail": self.detail, "progress": round(self.progress, 2),
+            "status": asking.state if asking and self.status != "no_phone" else self.status,
+            "phones": [p.public() for p in cable.phones], "asking": asking and asking.public(), "detail": self.detail, "progress": round(self.progress, 2),
             "version": self.version, "default_dest": self.default_dest, "jobs": [j.public() for j in self.jobs.values()],
-            "update": self.updater and self.updater.public(),
+            "update": self.updater and self.updater.public(), "screen": self.screen.public(),
         }
         if phone:
-            out["phone"] = {"name": phone.name, "model": phone.model, "ios": phone.ios, **self.storage}
+            out["phone"] = {"udid": phone.udid, "name": phone.name, "kind": phone.kind, "model": phone.model, "ios": phone.ios, **self.storage}
             if lib:
                 out["phone"]["speed"] = round(self.cable)
                 out["phone"]["slow_cable"] = phone.product in USB3_MODELS and 0 < self.cable < 60e6
@@ -399,7 +413,8 @@ def build(state: State, key: str, port: int) -> Starlette:
     async def copy_photos(request):
         phone, lib = ready()
         body = await request.json()
-        opts = transfer.PhotoOptions(**{k: body["options"][k] for k in ("edited", "live_video", "sidecars", "layout", "jpeg")})
+        opts = transfer.PhotoOptions(**{k: body["options"][k] for k in ("edited", "live_video", "sidecars", "layout", "jpeg")},
+                                     names=str(body["options"].get("names") or "{name}")[:200])
         albums = {x.id: x for x in lib.albums}
         groups = [((*albums[i].folder, albums[i].title), albums[i].items) for i in body.get("albums", [])]
         if body.get("photos"):
@@ -407,6 +422,16 @@ def build(state: State, key: str, port: int) -> Starlette:
             groups.append(((*source.folder, source.title) if source else None, body["photos"]))
         job = state.job_for(body)
         return JSONResponse(state.start(job, transfer.copy_photos(phone, lib, job, groups, opts)))
+
+    async def example_name(request):
+        """What the first photo of a copy would be called."""
+        _, lib = ready()
+        asset = lib.assets.get(request.query_params["photo"])
+        album = next((x for x in lib.albums if x.id == request.query_params.get("album")), None)
+        if not asset:
+            raise files.BadPath("That photo is no longer in the library.")
+        name = transfer.wanted_name(asset, (*album.folder, album.title) if album else None, request.query_params["names"][:200])
+        return JSONResponse({"name": name + (f".{asset.filename.rpartition('.')[2]}" if "." in asset.filename else "")})
 
     async def copy_files(request):
         phone, _ = ready()
@@ -518,6 +543,53 @@ def build(state: State, key: str, port: int) -> Starlette:
             await asyncio.to_thread(state.show)
         return Response(status_code=204)
 
+    # -- the iPhone's screen --
+
+    async def start_screen(request):
+        phone, _ = ready()
+        await state.screen.start(phone)
+        return Response(status_code=204)
+
+    async def stop_screen(request):
+        task = asyncio.create_task(state.screen.stop())
+        state.tasks.add(task)
+        task.add_done_callback(state.tasks.discard)
+        return Response(status_code=204)
+
+    def ask_screen(path: str):
+        """Hand a request on to the screen helper as it is."""
+        async def serve(request):
+            try:
+                status, kind, body = await state.screen.ask(request.method, path, await request.body())
+            except (OSError, asyncio.IncompleteReadError, TimeoutError):
+                raise NotShown() from None
+            return Response(body, status, KEEP, kind)
+        return serve
+
+    def watch_screen(path: str):
+        async def serve(request):
+            if state.screen.state != "on":
+                raise NotShown()
+            parts = state.screen.watch(path, plain="plain" in request.query_params)
+            return StreamingResponse(parts, media_type="application/octet-stream", headers=KEEP)
+        return serve
+
+    async def screen_input(request):
+        await state.screen.act((await request.json())["events"])
+        return Response(status_code=204)
+
+    async def save_screenshot(request):
+        folder = Path(state.default_dest, "Screenshots")
+        folder.mkdir(parents=True, exist_ok=True)
+        name, picture = f"{state.phone.name if state.phone else 'iPhone'} {datetime.now():%Y-%m-%d %H.%M.%S.%f}"[:-3], await request.body()
+        path = folder / f"{transfer.clean_name(name, 120)}.png"
+        await asyncio.to_thread(path.write_bytes, picture)
+        return JSONResponse({"name": path.name, "folder": str(folder)})
+
+    async def choose_phone(request):
+        await state.choose(str((await request.json())["udid"]))
+        return Response(status_code=204)
+
     async def refresh(request):
         state.refresh()
         return Response(status_code=204)
@@ -558,6 +630,7 @@ def build(state: State, key: str, port: int) -> Starlette:
         routes=[
             Route("/", page("index.html", "text/html")),
             Route("/app.js", page("app.js", "text/javascript")),
+            Route("/screen.js", page("screen.js", "text/javascript")),
             Route("/style.css", page("style.css", "text/css")),
             Route("/icon.svg", page("icon.svg", "image/svg+xml")),
             Route("/inter.woff2", page("inter.woff2", "font/woff2")),
@@ -570,6 +643,7 @@ def build(state: State, key: str, port: int) -> Starlette:
             Route("/api/copy/photos", copy_photos, **post),
             Route("/api/copy/files", copy_files, **post),
             Route("/api/space", space),
+            Route("/api/name", example_name),
             Route("/api/usage", patient(usage)),
             Route("/api/jobs/clear", clear_jobs, **post),
             Route("/api/jobs/{id}/stop", stop_job, **post),
@@ -580,12 +654,25 @@ def build(state: State, key: str, port: int) -> Starlette:
             Route("/api/files", send_file, methods=["PUT"]),
             Route("/api/pick", pick_folder, **post),
             Route("/api/refresh", refresh, **post),
+            Route("/api/phone", choose_phone, **post),
+            Route("/api/screen/start", start_screen, **post),
+            Route("/api/screen/stop", stop_screen, **post),
+            Route("/api/screen/codec", ask_screen("/codec")),
+            Route("/api/screen/stream", watch_screen("/stream.bin")),
+            Route("/api/screen/sound", watch_screen("/audio.bin")),
+            Route("/api/screen/input", screen_input, **post),
+            Route("/api/screen/clearer", ask_screen("/pli"), **post),
+            Route("/api/screen/restart", ask_screen("/restart"), **post),
+            Route("/api/screen/rotate", ask_screen("/rotate"), **post),
+            Route("/api/screen/clipboard", ask_screen("/clipboard"), methods=["GET", "POST"]),
+            Route("/api/screen/clipboard/image", ask_screen("/clipboard/image"), methods=["GET", "POST"]),
+            Route("/api/screen/picture", save_screenshot, **post),
             Route("/api/show", show_window, **post),
             Route("/api/update", install_update, **post),
             Route("/api/open-apple-devices", open_apple_devices, **post),
         ],
         exception_handlers={
-            PhoneProblem: failed(503), files.BadPath: failed(400), KeyError: failed(400),
+            PhoneProblem: failed(503), NotShown: failed(503), files.BadPath: failed(400), KeyError: failed(400),
             CopyError: failed(502), PyMobileDevice3Exception: refused, OSError: failed(502), **dict.fromkeys(LOST, disconnected),
         },
     )

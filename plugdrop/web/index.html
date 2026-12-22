@@ -48,6 +48,15 @@
   <symbol id="i-info" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M10 9v5M10 6.2v.1"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 20 20"><path d="M16.5 10A6.5 6.5 0 1 1 14.3 5M16.5 2.5v4h-4"/></symbol>
   <symbol id="i-live" viewBox="0 0 20 20"><circle cx="10" cy="10" r="2"/><circle cx="10" cy="10" r="4.8"/><circle cx="10" cy="10" r="7.7" stroke-dasharray="1.5 1.7"/></symbol>
+  <symbol id="i-dates" viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="13.500" rx="2.500"/><path d="M2.500 8.200h15M6.500 2.200v3M13.500 2.200v3"/></symbol>
+  <symbol id="i-mirror" viewBox="0 0 20 20"><rect x="5" y="1.800" width="10" height="16.400" rx="2.600"/><path d="M8.700 4.300h2.600"/></symbol>
+  <symbol id="i-home" viewBox="0 0 20 20"><path d="M3.200 9.300 10 3.300l6.800 6M5 8v7.200c0 .8.600 1.400 1.400 1.400h7.200c.8 0 1.400-.6 1.400-1.400V8"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 20 20"><rect x="4.200" y="8.800" width="11.600" height="8.200" rx="2"/><path d="M6.800 8.800V6.200a3.200 3.200 0 0 1 6.400 0v2.600"/></symbol>
+  <symbol id="i-louder" viewBox="0 0 20 20"><path fill="currentColor" stroke-width="1" d="M2 7.800h2.300l3.700-3.300v11L4.300 12.200H2Z"/><path d="M11.500 10h6M14.500 7v6"/></symbol>
+  <symbol id="i-quieter" viewBox="0 0 20 20"><path fill="currentColor" stroke-width="1" d="M2 7.800h2.300l3.700-3.300v11L4.300 12.200H2Z"/><path d="M11.500 10h6"/></symbol>
+  <symbol id="i-siri" viewBox="0 0 20 20"><rect x="7.300" y="2" width="5.400" height="9.600" rx="2.700"/><path d="M4.500 9.300a5.500 5.500 0 0 0 11 0M10 14.800v3"/></symbol>
+  <symbol id="i-turn" viewBox="0 0 20 20"><rect x="3" y="8.500" width="14.500" height="8.500" rx="2"/><path d="M4 5.500a6.500 6.500 0 0 1 8.500-2M4 2.300v3.200h3.200"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 20 20"><path d="M3.900 6h2.300l1.200-1.900h5.200L13.800 6h2.300c.8 0 1.400.6 1.400 1.400v7.200c0 .8-.6 1.400-1.400 1.400H3.900c-.8 0-1.400-.6-1.400-1.400V7.400C2.500 6.600 3.100 6 3.900 6Z"/><circle cx="10" cy="10.800" r="2.900"/></symbol>
   <symbol id="i-cloud" viewBox="0 0 20 20"><path d="M6 15.5a3.5 3.5 0 0 1-.3-7A4.5 4.5 0 0 1 14.4 8 3.8 3.8 0 0 1 14 15.5Z"/></symbol>
 </svg>
 
@@ -65,6 +74,12 @@
       <div class="heading"><h1 id="title"></h1><p id="subtitle"></p></div>
       <input id="search" type="search" placeholder="Search" title="Search by name, caption or date" aria-label="Search photos" autocomplete="off" spellcheck="false">
       <select id="sort" aria-label="Sort photos" title="Sort"><option value="">Album order</option><option value="new">Newest first</option><option value="old">Oldest first</option><option value="big">Largest first</option></select>
+      <button id="dates" class="icon" popovertarget="when" aria-label="Choose dates" title="Choose dates"><svg><use href="#i-dates"/></svg></button>
+      <div id="when" class="panel" popover>
+        <h2>Photos from</h2>
+        <div id="presets" class="presets"></div>
+        <div class="group range"><label>From<input id="from" type="date"></label><label>To<input id="to" type="date"></label></div>
+      </div>
       <input id="zoom" type="range" min="90" max="260" step="10" aria-label="Thumbnail size" title="Thumbnail size">
       <div id="actions" class="actions"></div>
     </header>
@@ -90,6 +105,16 @@
         <label><input type="radio" name="layout" value="month"><span>By month</span></label>
         <label><input type="radio" name="layout" value="flat"><span>All together</span></label>
       </div>
+    </fieldset>
+    <fieldset id="naming"><legend class="caption">Name files</legend>
+      <div class="group">
+        <select id="names" aria-label="Name files">
+          <option value="{name}">Original name</option><option value="{date} {name}">Date and original name</option>
+          <option value="{date} {time}">Date and time</option><option value="{album} {date} {time}">Album, date and time</option><option value="">My own pattern</option>
+        </select>
+        <div id="own" hidden><input id="pattern" type="text" maxlength="200" spellcheck="false" autocomplete="off" aria-label="Your pattern"><div id="tokens" class="tokens"></div></div>
+      </div>
+      <p id="example" class="space" aria-live="polite"></p>
     </fieldset>
     <fieldset id="extras"><legend class="caption">Originals keep all their metadata, exactly as shot. Also copy:</legend>
       <div class="group">

@@ -1,6 +1,6 @@
 """Run interface.js in a hidden Edge against the simulated iPhone: `uv run python -m tests.run_interface`.
 
-With --shots <folder> it also saves pictures of the main screens.
+With --shots <folder> it also saves pictures of the main screens. --only page|mouse|screen|replug runs one part.
 """
 
 import asyncio
@@ -71,8 +71,11 @@ async def main() -> int:
                 await page.run(f"window.DEST = {json.dumps(str(Path(temporary, 'copies')))}")
                 if shots:
                     await pictures(page, shots)
-                result = await page.run((ROOT / "tests/interface.js").read_text("utf-8"))
-                result["failed"] += await with_a_real_mouse(page) + await replug(page)
+                only = sys.argv[sys.argv.index("--only") + 1].split(",") if "--only" in sys.argv else ["page", "mouse", "screen", "replug"]
+                result = await page.run((ROOT / "tests/interface.js").read_text("utf-8")) if "page" in only else {"failed": []}
+                for name, part in (("mouse", with_a_real_mouse), ("screen", the_iphone_screen), ("replug", replug)):
+                    if name in only:
+                        result["failed"] += await part(page)
                 result["frames per second while scrolling"] = await page.run(SCROLL)
                 result["errors"] = page.problems
                 print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -172,6 +175,95 @@ async def with_a_real_mouse(page: Page) -> list[str]:
     await page.run("document.querySelector('#select').click()")
     await page.send("Emulation.setDeviceMetricsOverride", width=1320, height=860, deviceScaleFactor=1, mobile=False)
     await asyncio.sleep(0.3)
+    return failed
+
+
+async def the_iphone_screen(page: Page) -> list[str]:
+    """Shows the simulated iPhone's screen, taps, types, scrolls and turns it."""
+    failed = []
+
+    async def until(name, code, seconds=12):
+        for _ in range(int(seconds * 10)):
+            if await page.run(f"!!({code})"):
+                return
+            await asyncio.sleep(0.1)
+        failed.append(f"{name}: {await page.run('document.querySelector(`#content`).innerText.slice(0, 200)')}")
+
+    async def phone():
+        return await page.run("await (await fetch('/api/screen/clipboard')).json()")
+
+    async def check(name, test):
+        for _ in range(50):
+            seen = await phone()
+            if test(seen):
+                return
+            await asyncio.sleep(0.1)
+        failed.append(f"{name}: {seen}"[:600])
+
+    async def key(code, text="", modifiers=0):
+        for kind in ("rawKeyDown", "keyUp"):
+            await page.send("Input.dispatchKeyEvent", type=kind, code=code, key=text, modifiers=modifiers, windowsVirtualKeyCode=ord(text.upper()) if text else 0)
+
+    nav = "[...document.querySelectorAll('#nav button')].find(b => b.textContent.startsWith('%s')).click()"
+    colours = """(() => { const c = document.querySelector('.device canvas'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, s = new Set();
+        for (let i = 0; i < d.length; i += 4004) s.add(d[i] >> 5 << 6 | d[i + 1] >> 5 << 3 | d[i + 2] >> 5); return s.size; })()"""
+    await page.run(nav % "iPhone Screen")
+    await until("the screen can be started", "document.querySelector('.setup .primary')?.textContent === 'Show the screen'")
+    await page.run("document.querySelector('.setup .primary').click()")
+    await until("the screen appears", "document.querySelector('.device.ready')", 30)
+    if failed:
+        return failed + [await page.run("await (async () => JSON.stringify([(await import('/app.js')).S.live.screen, document.querySelector('#title').textContent, performance.getEntriesByType('resource').slice(-6).map(r => r.name + ' ' + r.responseStatus)]))()")]
+    await until("the picture has colours", f"{colours} > 15")
+    x, y, w, h = await page.run("(() => { const r = document.querySelector('.device canvas').getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; })()")
+    if abs(w / h - 632 / 1376) > 0.01 or y + h > 860:
+        failed.append(f"shape and size of the screen: {w} x {h}")
+
+    async def mouse(kind, at, buttons=0):
+        await page.send("Input.dispatchMouseEvent", type=kind, x=x + w * at[0], y=y + h * at[1], button="left", buttons=buttons, clickCount=1)
+
+    notes = (532 / 632, 380 / 1376)
+    await mouse("mousePressed", notes, 1)
+    await mouse("mouseReleased", notes)
+    await check("a click taps where it was", lambda p: p["app"] == "Notes")
+    for letter in "hey":
+        await key(f"Key{letter.upper()}", letter)
+    await check("typing", lambda p: p["typed"] == "hey")
+    await page.run("(() => { const d = new DataTransfer(); d.setData('text/plain', ' from the PC'); document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); })()")
+    await check("pasting", lambda p: p["typed"] == "hey from the PC")
+    await check("every key is let go", lambda p: [v for k, v in p["log"] if k == "key"][-1] == {"usages": []})
+    await page.send("Input.dispatchMouseEvent", type="mouseWheel", x=x + w / 2, y=y + h / 2, deltaX=0, deltaY=120)
+    await check("the wheel drags and lets go", lambda p: p["log"][-1][0] == "touch" and p["log"][-1][1]["type"] == "release" and p["log"][-1][1]["y"] < 32768 - 5000)
+    await mouse("mousePressed", (0.5, 0.5), 1)
+    await mouse("mouseMoved", (0.5, 0.4), 1)
+    await page.run("window.dispatchEvent(new Event('blur'))")
+    await check("nothing stays pressed when the window is left", lambda p: p["log"][-1][1]["type"] == "release")
+    await mouse("mouseReleased", (0.5, 0.4))
+    await page.run("document.querySelector('[aria-label=\"Turn sideways\"]').click()")
+    await until("turned", "(() => { const r = document.querySelector('.device canvas').getBoundingClientRect(); return r.width > r.height * 2 && r.right < innerWidth; })()")
+    x, y, w, h = await page.run("(() => { const r = document.querySelector('.device canvas').getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; })()")
+    await mouse("mousePressed", (0.25, 0.1), 1)  # turned to the left: the upright screen's top right
+    await mouse("mouseReleased", (0.25, 0.1))
+    await check("a click taps the right place when turned", lambda p: abs(p["log"][-1][1]["x"] / 65535 - 0.9) < 0.02 and abs(p["log"][-1][1]["y"] / 65535 - 0.25) < 0.02)
+    saved = await page.run("""await (async () => { const real = window.fetch; let seen;
+        window.fetch = async (u, o) => { if (u !== '/api/screen/picture') return real(u, o); const b = await createImageBitmap(o.body); seen = [o.body.type, b.width, b.height];
+          return new Response('{"folder": "Pictures"}', { headers: { 'content-type': 'application/json' } }); };
+        document.querySelector('[aria-label="Save a screenshot"]').click();
+        for (let n = 0; n < 50 && !seen; n++) await new Promise(r => setTimeout(r, 100));
+        window.fetch = real; return seen; })()""")
+    if saved != ["image/png", 1376, 632]:
+        failed.append(f"a screenshot has the screen's own size: {saved}")
+    # a PC that can't play the iPhone's own format, and coming back from another view
+    await page.run("window.realTest = VideoDecoder.isConfigSupported; VideoDecoder.isConfigSupported = async c => ({ supported: !c.codec.startsWith('hev') })")
+    await page.run(nav % "Albums")
+    await asyncio.sleep(0.5)
+    if await page.run("document.querySelector('.device')"):
+        failed.append("the screen goes away with its view")
+    await page.run(nav % "iPhone Screen")
+    await until("the screen is back, as H.264", f"document.querySelector('.device.ready') && {colours} > 1")
+    await page.run("VideoDecoder.isConfigSupported = window.realTest; [...document.querySelectorAll('#actions button')].at(-1).click()")
+    await until("Stop ends it and doesn't start again", "document.querySelector('.setup .primary')?.textContent === 'Show the screen'")
+    await asyncio.sleep(1)
+    await until("still stopped", "document.querySelector('.setup .primary')?.textContent === 'Show the screen'", 1)
     return failed
 
 

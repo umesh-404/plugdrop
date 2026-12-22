@@ -1,6 +1,6 @@
 [project]
 name = "plugdrop"
-version = "1.0.0"
+version = "1.1.0"
 description = "Your iPhone's real albums and files on Windows, over a USB cable"
 readme = "README.md"
 license = "GPL-3.0-or-later"

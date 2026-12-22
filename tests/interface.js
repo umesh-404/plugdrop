@@ -27,6 +27,40 @@ await (async () => {
   check("largest first has no headings, videos first", !$(".grid h2") && $$(".tile > button[data-n]").find(b => b.dataset.n === "0").ariaLabel.startsWith("Video"));
   sort("new"); await wait(300);
 
+  // dates
+  const day = b => $(`#${b}`), type = (b, v) => { day(b).value = v; day(b).dispatchEvent(new Event("change")); };
+  const total = () => parseInt($("#subtitle").textContent.match(/([\d,]+) photo/)?.[1].replace(",", "") || 0) + parseInt($("#subtitle").textContent.match(/([\d,]+) video/)?.[1] || 0);
+  $("#dates").click(); await wait(300);
+  check("the dates open next to their button", $("#when").matches(":popover-open") && Math.abs($("#when").getBoundingClientRect().top - $("#dates").getBoundingClientRect().bottom) < 14, $("#when").getBoundingClientRect());
+  type("from", "2025-04-01"); type("to", "2025-05-15"); await wait(200);
+  const some = total();
+  check("only photos from these days", some > 10 && some < 30 && $$(".grid h2").every(x => /April|May/.test(x.textContent)), [some, $$(".grid h2").map(x => x.textContent)]);
+  check("the button says so", $("#dates").classList.contains("on") && $("#dates").title.includes("2025") && $("#subtitle").textContent.includes("2025"), $("#dates").title);
+  type("from", "2025-05-15"); type("to", "2025-04-01"); await wait(100);
+  check("the wrong way round is understood", total() === some, total());
+  type("from", ""); await wait(100);
+  check("from the beginning", total() > 10 && $("#subtitle").textContent.startsWith("Until"), $("#subtitle").textContent);
+  $$("#presets button").find(b => b.textContent === "Today").click(); await wait(100);
+  check("no photos from today, and a way back", $(".empty button")?.textContent === "Show all dates" && day("from").value === day("to").value, $("#content").textContent);
+  $$("#presets button").find(b => b.textContent === "Last year").click(); await wait(100);
+  check("last year", day("from").value.endsWith("-01-01") && day("to").value.endsWith("-12-31") && $$("#presets [aria-pressed=true]").length === 1, [day("from").value, day("to").value]);
+  type("to", "2025-05-15"); type("from", "2025-04-01"); $("#when").hidePopover();
+
+  // names
+  $("#actions .primary").click(); await wait(200);
+  const names = $("#names"), choose = async v => { names.value = v; names.dispatchEvent(new Event("change")); await wait(350); return $("#example").textContent; };
+  check("copies what is shown", $("#copy-title").textContent === `Copy ${some} items`, $("#copy-title").textContent);
+  check("original names", /^For example IMG_\d+\.\w+$/.test(await choose("{name}")), $("#example").textContent);
+  check("date and time", /^For example 2025-05-\d\d \d\d\.\d\d\.\d\d\.\w+$/.test(await choose("{date} {time}")), $("#example").textContent);
+  await choose(""); $("#pattern").value = "Trip "; $("#pattern").setSelectionRange(5, 5);
+  $$("#tokens button").find(b => b.textContent === "Year").click(); await wait(350);
+  check("own pattern", $("#pattern").value === "Trip {year}" && /^For example Trip 2025\.\w+$/.test($("#example").textContent), [$("#pattern").value, $("#example").textContent]);
+  await choose("{name}");
+  check("the buttons stay in sight", $("#go").getBoundingClientRect().bottom <= innerHeight, $("#go").getBoundingClientRect().bottom);
+  $("#cancel").click();
+  nav("All photos").click(); await wait(400);
+  check("another view starts with all dates", !$("#dates").classList.contains("on") && total() === 260, total());
+
   // selecting
   const pick = n => $(`.tile > button[data-n="${n}"]`).parentElement.querySelector(".pick");
   click(pick(8)); await wait(50);

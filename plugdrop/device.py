@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
+from cryptography.hazmat.primitives.asymmetric import rsa
 from pymobiledevice3 import exceptions as ex
 from pymobiledevice3 import usbmux
 from pymobiledevice3.lockdown import LockdownClient, create_using_usbmux
 from pymobiledevice3.services.afc import AfcService
+from pymobiledevice3.services.amfi import AmfiService
 from pymobiledevice3.services.house_arrest import HouseArrestService
 from pymobiledevice3.services.installation_proxy import InstallationProxyService
 from pymobiledevice3.services.springboard import SpringBoardServicesService
@@ -30,6 +34,8 @@ BULK_CONNECTIONS = 4
 BIG = 16 << 20  # bytes; on a slow cable such files are copied one at a time, on the lane that yields to all others
 SLOW = 80e6  # bytes/s; USB 2 manages about 40
 PATIENCE = 15  # seconds
+GLANCE = 8  # seconds a phone gets to say who it is
+ASKING = 60  # seconds to wait for "Trust" before looking again at what is plugged in
 KEEP_OPEN = 60  # seconds an app's folder stays open after its last use
 
 # Models whose USB-C port runs at 10 Gb/s. Only used to word the slow-cable hint.
@@ -67,6 +73,7 @@ class Phone:
     model: str
     product: str
     ios: str
+    kind = "iPhone"  # or iPad, iPod
 
     def media(self):
         """Connection for small, interactive reads such as thumbnails."""
@@ -109,6 +116,21 @@ class Phone:
     async def alive(self) -> bool:
         """Whether the phone is still plugged in."""
         raise NotImplementedError
+
+    async def developer_mode(self) -> bool:
+        """Whether the phone lets a computer see and control its screen."""
+        raise NotImplementedError
+
+    async def offer_developer_mode(self) -> None:
+        """Make the switch for it appear in the phone's settings. iOS hides it until a computer asks."""
+        raise NotImplementedError
+
+    def screen_command(self) -> list[str]:
+        """What to start the program with, so that it shows this phone's screen."""
+        raise NotImplementedError
+
+    async def look_around(self) -> None:
+        """Notice other phones that are plugged in or taken away meanwhile."""
 
     async def repair(self) -> bool:
         """Reopen whatever connections have stopped answering. False if the phone can't be reached."""
@@ -158,9 +180,85 @@ class AppFolder:
         self.service, self.users, self.broken, self.turn = service, 0, False, None
 
 
-class RealPhone(Phone):
-    prefer = ""  # the UDID to connect to if several iPhones are plugged in
+@dataclass
+class Plugged:
+    """An iPhone or iPad on the cable, whether or not it lets this PC in."""
 
+    udid: str
+    name: str = "iPhone"
+    model: str = ""
+    kind: str = "iPhone"  # or iPad, iPod
+    state: str = "ready"  # ready, untrusted, locked, denied, error
+
+    def public(self) -> dict:
+        return {"udid": self.udid, "name": self.name, "model": self.model, "kind": self.kind, "state": self.state}
+
+
+class Cable:
+    """What is plugged in, and which one the user wants. The interface shows this while a phone isn't ready yet."""
+
+    def __init__(self):
+        self.prefer = ""  # the UDID to connect to if several are plugged in
+        self.phones: list[Plugged] = []
+        self.waiting: Plugged | None = None  # the one that has to be unlocked or trusted first
+        self._known: dict[str, Plugged] = {}
+
+    async def devices(self) -> list:
+        """The devices on the cable, the preferred one first."""
+        try:
+            found = [d for d in await usbmux.list_devices() if d.is_usb]
+        except (ex.ConnectionFailedToUsbmuxdError, ConnectionError, OSError) as e:
+            raise PhoneProblem("no_service", str(e)) from e
+        return sorted(found, key=lambda d: not d.matches_udid(self.prefer))
+
+    async def look(self, device) -> tuple[Plugged | None, LockdownClient | None]:
+        """Ask a device who it is, without asking its owner anything. With the connection if it lets this PC in."""
+        client = None
+        try:
+            async with asyncio.timeout(GLANCE):
+                client = await create_using_usbmux(serial=device.serial, connection_type="USB", autopair=False)
+            seen = self._known[device.serial] = describe(client, device.serial)
+            if seen.kind not in ("iPhone", "iPad", "iPod"):
+                await _quietly_close(client)
+                return None, None
+            if client.paired:
+                return seen, client
+            seen.state = "untrusted"
+            await _quietly_close(client)
+        except LOST:
+            return None, None  # unplugged this very moment
+        except Exception as e:
+            log.info("a device doesn't answer yet: %r", e)
+            seen = self._known.setdefault(device.serial, Plugged(device.serial))
+            seen.state = "locked" if isinstance(e, ex.PasswordRequiredError) else "error"
+        return seen, None
+
+    async def refresh(self) -> None:
+        """Keep the list current while a phone is in use, so that another one can be chosen."""
+        try:
+            devices = await self.devices()
+        except PhoneProblem:
+            return
+        serials = {d.serial for d in devices}
+        self._known = {k: v for k, v in self._known.items() if k in serials}
+        for d in devices:
+            if d.serial not in self._known:
+                _, client = await self.look(d)
+                if client:
+                    await _quietly_close(client)
+        self.phones = [self._known[d.serial] for d in devices if d.serial in self._known and self._known[d.serial].kind in ("iPhone", "iPad", "iPod")]
+
+
+def describe(client, serial: str) -> Plugged:
+    info = client.short_info
+    kind = info.get("DeviceClass") or "iPhone"
+    return Plugged(info.get("UniqueDeviceID") or serial, info.get("DeviceName") or kind, client.display_name or info.get("ProductType") or kind, kind)
+
+
+cable = Cable()
+
+
+class RealPhone(Phone):
     def __init__(self, lockdown):
         info = lockdown.short_info
         self._lockdown = lockdown
@@ -173,6 +271,7 @@ class RealPhone(Phone):
         self.udid = info["UniqueDeviceID"] or ""
         self.name = info["DeviceName"] or "iPhone"
         self.product = info["ProductType"] or ""
+        self.kind = info.get("DeviceClass") or "iPhone"
         self.model = lockdown.display_name or self.product or "iPhone"
         self.ios = info["ProductVersion"] or ""
         self._services: list[AfcService] = []  # thumbnails and other small reads; checksums
@@ -185,31 +284,16 @@ class RealPhone(Phone):
 
     @classmethod
     async def connect(cls) -> "RealPhone":
-        try:
-            devices = [d for d in await usbmux.list_devices() if d.is_usb]
-            devices.sort(key=lambda d: not d.matches_udid(cls.prefer))  # the one a copy is waiting for
-        except (ex.ConnectionFailedToUsbmuxdError, ConnectionError, OSError) as e:
-            raise PhoneProblem("no_service", str(e)) from e
-        if not devices:
-            raise PhoneProblem("no_phone")
-        try:
-            lockdown = await create_using_usbmux(
-                serial=devices[0].serial, connection_type="USB", pair_timeout=60
-            )
-        except ex.PasswordRequiredError as e:
-            raise PhoneProblem("locked") from e
-        except ex.UserDeniedPairingError as e:
-            raise PhoneProblem("denied") from e
-        except (ex.PairingError, ex.NotPairedError, ex.NotTrustedError, TimeoutError) as e:
-            raise PhoneProblem("untrusted") from e
-        except LOST as e:
-            raise PhoneProblem("no_phone", str(e)) from e
+        lockdown, device = await cls._choose()
+        cable.waiting = None
         phone = cls(lockdown)
-        phone._device = devices[0]
+        phone._device = device
         try:
             try:
                 for _ in range(BULK_CONNECTIONS):
                     phone._lanes.append(await phone._open_lane())
+            except ex.PasswordRequiredError:
+                raise
             except Exception as e:
                 log.warning("fast lanes unavailable, using the standard route: %r", e)
                 for lane in phone._lanes:
@@ -218,10 +302,78 @@ class RealPhone(Phone):
                 for _ in range(BULK_CONNECTIONS):
                     phone._standard.append(await phone._open_service())
             await phone.freshen()
+        except ex.PasswordRequiredError as e:  # trusted, but not unlocked since it was switched on
+            await phone.close()
+            raise PhoneProblem("locked") from e
         except BaseException:
             await phone.close()
             raise
         return phone
+
+    @classmethod
+    async def _choose(cls):
+        """The phone to use: the one asked for, else the first that lets this PC in, else one that still has to."""
+        devices = await cable.devices()
+        looks = await asyncio.gather(*(cable.look(d) for d in devices))
+        found = [(seen, client, d) for (seen, client), d in zip(looks, devices) if seen]
+        cable.phones = [seen for seen, *_ in found]
+        if not found:
+            cable.waiting = None
+            raise PhoneProblem("no_phone")
+        asked = found[0][2].matches_udid(cable.prefer)
+        chosen = found[0] if asked else next((f for f in found if f[1]), found[0])
+        for _, client, _ in found:
+            if client and client is not chosen[1]:
+                await _quietly_close(client)
+        seen, client, device = chosen
+        return client or await cls._ask(seen, device), device
+
+    @staticmethod
+    async def _ask(seen: Plugged, device) -> LockdownClient:
+        """Have the phone ask its owner to trust this PC, and wait for the answer."""
+        others = {d.serial for d in await cable.devices()}
+        client = None
+        try:
+            async with asyncio.timeout(GLANCE):
+                client = await create_using_usbmux(serial=device.serial, connection_type="USB", autopair=False)
+            key = await asyncio.to_thread(rsa.generate_private_key, public_exponent=65537, key_size=2048)
+            asked, end = cable.prefer, time.monotonic() + ASKING
+            while time.monotonic() < end:
+                try:
+                    async with asyncio.timeout(GLANCE):
+                        await client.pair(timeout=0, private_key=key)
+                    seen.state = "ready"
+                    await _quietly_close(client)
+                    async with asyncio.timeout(GLANCE):
+                        client = await create_using_usbmux(serial=device.serial, connection_type="USB", autopair=False)
+                    if not client.paired:
+                        raise PhoneProblem("untrusted")
+                    fresh, client = client, None
+                    return fresh
+                except ex.PairingDialogResponsePendingError:
+                    seen.state = "untrusted"
+                except ex.PasswordRequiredError:
+                    seen.state = "locked"
+                cable.waiting = seen
+                await asyncio.sleep(1)
+                if cable.prefer != asked or {d.serial for d in await cable.devices()} != others:
+                    break  # another phone was chosen, plugged in or taken away: look again
+            raise PhoneProblem(seen.state)
+        except ex.UserDeniedPairingError as e:
+            seen.state = "denied"
+            raise PhoneProblem("denied") from e
+        except ex.PasswordRequiredError as e:
+            seen.state = "locked"
+            raise PhoneProblem("locked") from e
+        except (ex.PairingError, ex.NotPairedError, ex.NotTrustedError, TimeoutError) as e:
+            seen.state = "untrusted"
+            raise PhoneProblem("untrusted") from e
+        except LOST as e:
+            cable.waiting = None
+            raise PhoneProblem("no_phone", str(e)) from e
+        finally:
+            if client:
+                await _quietly_close(client)
 
     async def _open_service(self) -> AfcService:
         service = AfcService(self._lockdown)
@@ -416,6 +568,18 @@ class RealPhone(Phone):
             return any(d.is_usb and d.matches_udid(self.udid) for d in await usbmux.list_devices())
         except Exception:
             return False
+
+    async def look_around(self) -> None:
+        await cable.refresh()
+
+    async def developer_mode(self) -> bool:
+        return bool(await self._lockdown.get_developer_mode_status())
+
+    async def offer_developer_mode(self) -> None:
+        await AmfiService(self._lockdown).reveal_developer_mode_option_in_ui()
+
+    def screen_command(self) -> list[str]:
+        return ["--screen", self.udid]
 
     async def close(self) -> None:
         self._closed = True
